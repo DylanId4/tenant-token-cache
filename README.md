@@ -29,13 +29,17 @@ async with httpx.AsyncClient(timeout=10) as http:
 Run the checks: `python test_token_cache.py` (no dependencies) and
 `python test_entra.py` (needs httpx). No test framework either way.
 
+**Background:** [Reactive token refresh, and why workflows break an hour
+in](REACTIVE-REFRESH.md): the failure modes this exists to avoid, and what
+proactive refresh does not fix.
+
 ---
 
 ## The problem
 
 A service calling a downstream API on behalf of many tenants needs a valid
-access token per tenant. The naive cache — a dict of tokens, refreshed when
-expired — breaks in four ways that only show up under real traffic, and each
+access token per tenant. The naive cache, a dict of tokens refreshed when
+expired, breaks in four ways that only show up under real traffic, and each
 one looks like an intermittent bug rather than a design flaw.
 
 ## How it works
@@ -53,7 +57,7 @@ sequenceDiagram
 
     C1->>Cache: get_token(acme)
     CN->>Cache: get_token(acme)
-    Note over Cache: no entry for acme — both paths miss
+    Note over Cache: no entry for acme, both paths miss
 
     Cache->>Cache: Caller 1 acquires lock[acme]
     Note over CN,Cache: Callers 2..50 block on that lock.<br/>Locks for other tenants are untouched,<br/>so tenant B keeps being served.
@@ -69,7 +73,7 @@ sequenceDiagram
 ```
 
 Step 8 is the part that is easy to get wrong. A waiter that fetches as soon as
-it acquires the lock turns one stampede into fifty *sequential* exchanges —
+it acquires the lock turns one stampede into fifty *sequential* exchanges,
 strictly worse than having no lock at all. The re-check is what makes it one.
 
 **The staleness window.** A token is treated as stale before the IdP would
@@ -104,7 +108,7 @@ cannot move the boundary.
 - **Monotonic clock, and refresh early.** Expiry is tracked against
   `time.monotonic()`, not wall clock, so an NTP correction or a VM resume
   cannot make an expired token look valid. A configurable skew (default 30s)
-  absorbs clock drift against the IdP and in-flight request time — a token
+  absorbs clock drift against the IdP and in-flight request time. A token
   with 2s left is useless for a call that takes 3s.
 - **Retry classification lives in the fetcher.** The cache retries only
   `RetryableError`. Retrying a 401 wastes time and can lock the client
@@ -113,7 +117,7 @@ cannot move the boundary.
   together retry together and knock over an IdP that is coming back up.
 - **The server's Retry-After wins over our backoff.** On a 429 the IdP states
   how long it is throttling us; guessing shorter only extends it. If the delay
-  it asks for exceeds `max_delay` the error is raised instead — holding a
+  it asks for exceeds `max_delay` the error is raised instead, since holding a
   caller for a minute is worse than letting it fail, and retrying earlier than
   asked is worse than both. Status codes alone are not enough to classify:
   Entra returns `temporarily_unavailable` on a 400, which is transient, while
@@ -126,7 +130,7 @@ Measured by `test_token_cache.py` against a fake IdP with 100 ms latency:
 | Behaviour | Result |
 |---|---|
 | 50 concurrent callers, cold cache | **1** token exchange, 116 ms total |
-| Same, without single-flight | 50 concurrent exchanges — same wall time, 50× the load the IdP rate-limits on |
+| Same, without single-flight | 50 concurrent exchanges, same wall time, 50× the load the IdP rate-limits on |
 | Healthy tenant while another tenant's IdP hangs 300 ms | served in **0 ms** |
 | Recovery from 2 transient failures | succeeds on attempt 3 |
 | Non-retryable error (bad credentials) | surfaced after 1 attempt, not 4 |
@@ -138,7 +142,7 @@ The Entra fetcher is covered by 10 more checks, driven through
 |---|---|
 | `429` + `Retry-After: 17` | retryable, 17 s propagated to the cache |
 | `503`, connect timeout | retryable, local backoff |
-| `401 invalid_client` | permanent — surfaced after 1 attempt, keeps the AADSTS code |
+| `401 invalid_client` | permanent: surfaced after 1 attempt, keeps the AADSTS code |
 | `400 temporarily_unavailable` | retryable despite the 4xx |
 | Non-JSON error body (proxy page) | handled, no crash |
 | Any error path | client secret absent from the message *and* its cause chain |
@@ -151,7 +155,7 @@ request contract.
 
 - **It is per-process.** Ten replicas mean ten token exchanges, not one. A
   shared cache would fix that and would also introduce a network hop, a
-  serialization format, and a failure mode of its own — out of scope here,
+  serialization format, and a failure mode of its own. Out of scope here,
   and the single-flight logic is where the subtle part lives either way.
 - **Refresh is lazy, not proactive.** The first caller after the skew window
   pays the exchange latency. A background refresh task would hide it, at the
@@ -163,7 +167,7 @@ request contract.
   and status-code handling are the fetcher's job by design.
 - **The Entra fetcher has never run against Entra.** Its request contract and
   error handling are verified against a mock transport, which proves the code
-  does what the documentation says Entra expects — not that Entra agrees. The
+  does what the documentation says Entra expects, not that Entra agrees. The
   first real tenant will find something; that is what the first run is for.
 - **Secrets are held in memory as plain strings.** `TenantConfig` takes the
   client secret directly, so it is the host application's job to source it
