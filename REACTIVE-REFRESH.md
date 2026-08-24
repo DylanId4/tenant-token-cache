@@ -25,9 +25,8 @@ This is reported often enough to be a genre. A few examples, all now closed:
 - [#18517](https://github.com/n8n-io/n8n/issues/18517): refresh never fires
   because the API signals expiry with 403 instead of 401
 
-The last one is the interesting one, and not because it is a bug. It was closed
-as **not planned**, which makes it a documented, deliberate boundary of the
-platform rather than something to wait out.
+Reading closed issues tells you what people reported, not what the platform does
+today. So I measured it.
 
 ## Two ways to refresh a token
 
@@ -43,54 +42,113 @@ clock, no bookkeeping, and it is correct even when the provider revokes a token
 early. That last property matters, because proactive refresh alone cannot detect a
 token that stopped working before its stated lifetime.
 
-The cost shows up in four places.
+## What n8n actually does, measured
 
-## 1. The expiry signal is not always 401
+Test rig: n8n 2.35.7 in Docker, a community credential using `preAuthentication`
+with an `expirable` token, and an instrumented fake identity provider issuing
+60-second tokens and logging every request.
 
-RFC 6750 says an expired token should produce `401` with
-`WWW-Authenticate: Bearer error="invalid_token"`. Real providers do not all
-agree. Microsoft Fabric and Avito are both documented in
-[#18517](https://github.com/n8n-io/n8n/issues/18517) as answering **403** for an
-expired token.
+Three findings, one of which contradicts what the issue list suggests.
 
-A refresh triggered only by 401 never fires against those APIs. The workflow
-does not recover; it fails until someone touches the credential by hand. And
-because the platform does not read `expires_in`, there is no second mechanism to
-fall back on.
+**Refresh is reactive, confirmed.** Across four expiry cycles n8n never read
+`expires_in`. It sent the stale token, took the rejection, then refreshed. In one
+cycle the token had been expired for 8.7 seconds and in another for 125 seconds;
+the behaviour was identical. The token's stated lifetime plays no part in the
+decision.
 
-This is why the status code alone is a bad classifier. `403` can mean "token
-expired" or "this token is fine, you just cannot do that": opposite responses,
-same number. The reliable signal is the provider's own error body, which is why
-that decision belongs wherever the provider's semantics are known, not in
-generic transport code.
+**The retry is transparent.** This is the part the issue reports do not convey:
 
-## 2. The refresh happens after a user-visible failure
+```
+[t+1023.2s] API    tok-1 EXPIRED  -> 401
+[t+1023.2s] TOKEN  #2 issued, expires_in=60
+[t+1023.3s] API    tok-2 valid    -> 200
+```
 
-Reactive refresh means the *first* call after expiry always fails. In a retried
-step that is invisible. In a step that writes something, or a webhook with a
-timeout, or a customer-facing action, it is not.
+One hundred milliseconds from rejection to success. n8n refreshed and replayed
+the request on its own. From the workflow's point of view, nothing failed. Any
+claim that reactive refresh causes a visible failure on every expiry does not
+survive contact with the current version.
 
-Worse, the recovery path is the least-tested code in the system. It runs once an
-hour, in production, usually under load, and often for the first time long after
-the workflow was signed off.
+**403 is handled.** On 2.35.7 a 403 triggers refresh exactly as a 401 does.
+[#18517](https://github.com/n8n-io/n8n/issues/18517) was closed as *not planned*,
+but the behaviour it asked for is present. Treat that issue as historical.
 
-## 3. Concurrency multiplies it
+So the honest position is narrower than the issue list implies: reactive refresh
+in n8n is not broken, and for a single sequential caller it is nearly free. The
+cost shows up elsewhere.
 
-Ten parallel branches share one expired token. All ten get rejected. All ten
-independently ask the identity provider for a new one.
+## 1. A wasted round trip, and an untested path
 
-The provider sees an 10x spike from one client, precisely when that client is
-already in a bad state. Entra ID answers `429` with `Retry-After`. If the client
-ignores that header and retries on its own backoff schedule, it extends its own
-throttling. A refresh storm reliably turns a one-second hiccup into a multi-minute
-outage.
+Every expiry cycle spends one guaranteed rejection before recovering. On a
+workflow that runs every few minutes, that is invisible. On a high-frequency one
+it is a steady trickle of failed calls against an API that may well be counting
+them, and some providers rate-limit on error volume.
 
-The fix is not more retries. It is **single-flight**: the first caller to notice
-the stale token takes a lock, fetches once, and everyone else waits and reads the
-result. Ten callers, one token request.
+The larger cost is that the recovery path is the least-exercised code involved.
+It runs once per token lifetime, in production, and often for the first time long
+after the workflow was signed off. If the replay itself fails, for a network blip
+or a slow provider, there is no second line of defence, because nothing was
+tracking expiry to begin with.
 
-The subtlety is that a waiter must re-check the cache after acquiring the lock.
-A waiter that fetches as soon as the lock frees turns one stampede into ten
+## 2. The status code is a poor classifier
+
+`403` can mean "your token expired" or "your token is fine, you just cannot do
+that". Opposite conditions, same number. A refresh keyed on status codes fires on
+both: harmless in the first case, a pointless extra token request in the second.
+
+The reliable signal is the provider's own error body, which is why that decision
+belongs wherever the provider's semantics are known rather than in generic
+transport code. Tracking expiry sidesteps the question for the common case, since
+the refresh happens before any status code is involved.
+
+## 3. Concurrency, measured: there is no single-flight
+
+Same rig, one HTTP Request node fed seven items, 20-second tokens.
+
+**Cold cache, no expiry involved.** Seven items, seven separate token requests
+inside the same tenth of a second:
+
+```
+[t+382.3s] TOKEN #1 issued, expires_in=20
+[t+382.3s] TOKEN #2 issued, expires_in=20
+   ... #3 #4 #5 #6 ...
+[t+382.3s] TOKEN #7 issued, expires_in=20
+[t+382.4s] API tok-1 valid -> 200
+   ... each item using its own token ...
+```
+
+This is the part worth sitting with. No token had expired. The node simply
+started with an empty cache and asked the identity provider seven times. The
+stampede is not an hourly expiry event, it is every cold start, scaled by item
+count.
+
+**Six of those seven tokens were orphaned immediately.** On the next execution
+all seven items send `tok-7`:
+
+```
+[t+438.3s] API tok-7 EXPIRED 36.0s ago -> 401   (all seven items)
+```
+
+The seven concurrent `preAuthentication` results were written to one stored
+credential and the last writer won. Tokens 1 through 6 were issued, paid for in
+latency and provider quota, and discarded. That is not only a missing
+single-flight, it is a write race on the credential store.
+
+**After expiry, the storm repeats.** Seven rejections produced eight token
+requests in under 200 ms. (Seven items, eight tokens: the extra one is
+unexplained, and I would rather record that than tidy it away.)
+
+Against a fake provider this is free. Against Entra ID it is eight token requests
+from one client in a fifth of a second, which is what `429` with `Retry-After`
+exists for, and a client that answers a throttle by retrying on its own schedule
+extends the throttle it is already under.
+
+The guard is **single-flight**: the first caller to notice the missing or stale
+token takes a lock, fetches once, and everyone else waits and reads the result.
+Seven callers, one token request.
+
+The subtlety is that a waiter must re-check the cache after acquiring the lock. A
+waiter that fetches as soon as the lock frees turns one stampede into seven
 *sequential* refreshes, strictly worse than having no lock at all.
 
 ## 4. Multi-tenant multiplies the credentials
